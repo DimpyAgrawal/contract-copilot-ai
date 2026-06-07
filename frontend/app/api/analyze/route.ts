@@ -19,20 +19,16 @@ export async function POST(req: NextRequest) {
 
     const fileBuffer = Buffer.from(await file.arrayBuffer());
 
-    // Extract text from PDF
+    // Extract text from PDF using dynamic import (works with Turbopack)
     let contractText = "";
     try {
-    // pdf-parse is in serverExternalPackages so we can require it directly
-    // eslint-disable-next-line @typescript-eslint/no-require-imports
-    const pdfParseModule = require("pdf-parse");
-    // Handle both CJS default export and named export
-    const pdfParse = pdfParseModule.default || pdfParseModule;
-    const pdfData = await pdfParse(fileBuffer);
-    contractText = pdfData.text;
+      const { default: pdfParse } = await import("pdf-parse");
+      const pdfData = await pdfParse(fileBuffer);
+      contractText = pdfData.text;
     } catch (pdfError) {
       console.error("PDF parse error:", pdfError);
-      // Fallback: try reading as plain text
-      contractText = fileBuffer.toString("utf-8").replace(/[^\x20-\x7E\n\r\t]/g, " ");
+      // Fallback: extract readable ASCII text
+      contractText = fileBuffer.toString("utf-8").replace(/[^\x20-\x7E\n\r\t]/g, " ").replace(/\s+/g, " ");
     }
 
     if (!contractText || contractText.trim().length < 50) {
