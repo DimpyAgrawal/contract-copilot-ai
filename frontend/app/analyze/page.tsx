@@ -1,10 +1,42 @@
 "use client";
 
-import { useState, useCallback, useRef } from "react";
+import { useState, useEffect, useCallback, useRef, Suspense } from "react";
 import Link from "next/link";
+import { useSearchParams, useRouter } from "next/navigation";
+import { ethers } from "ethers";
 import styles from "./analyze.module.css";
 
-// ─── Types ───────────────────────────────────────────────────────────────────
+// Monad Testnet Configuration
+const MONAD_TESTNET = {
+  chainId: 10143,
+  name: "Monad Testnet",
+  rpcUrl: "https://testnet-rpc.monad.xyz",
+  explorerUrl: "https://testnet.monadexplorer.com",
+};
+
+// ABI for Contract Registry
+const CONTRACT_REGISTRY_ABI = [
+  "function registerContract(bytes32 hash, tuple(address party, bytes signature)[] partySigs, string ipfsHash) external",
+  "function verify(bytes32 hash) external view returns (uint256 timestamp, address[] memory parties, string memory ipfsHash)",
+  "event ContractRegistered(bytes32 indexed hash, string ipfsHash)"
+];
+
+// Address of the deployed Contract Registry
+const CONTRACT_REGISTRY_ADDRESS =
+  process.env.NEXT_PUBLIC_MONAD_CONTRACT_ADDRESS || "0x80BDCd1cC21eF0e41De1d830e9F2FF0b8E168cCD"; // fallback mock/default address
+
+interface ContractDoc {
+  ipfsHash: string;
+  name: string;
+  contractHash: string;
+  uploadedBy: string;
+  uploadedAt: string;
+  parties: string[];
+  signatures: { [address: string]: string };
+  pushedOnChain: boolean;
+  txHash?: string;
+  text: string;
+}
 
 interface AnalysisResult {
   fileName: string;
@@ -57,18 +89,6 @@ interface ChatMessage {
   timestamp: Date;
 }
 
-interface MonadResult {
-  txHash: string;
-  blockNumber: number;
-  contractHash: string;
-  explorerUrl: string;
-  gasUsed: string;
-  isMock: boolean;
-  timestamp: number;
-}
-
-// ─── Helper Components ────────────────────────────────────────────────────────
-
 function RiskGauge({ score, level }: { score: number; level: string }) {
   const color =
     score >= 80 ? "#dc2626" : score >= 60 ? "#ef4444" : score >= 40 ? "#f59e0b" : score >= 20 ? "#84cc16" : "#10b981";
@@ -114,11 +134,29 @@ function SeverityBadge({ severity }: { severity: "high" | "medium" | "low" }) {
   );
 }
 
-// ─── Main Page ────────────────────────────────────────────────────────────────
-
 export default function AnalyzePage() {
-  const [isDragging, setIsDragging] = useState(false);
-  const [file, setFile] = useState<File | null>(null);
+  return (
+    <Suspense fallback={
+      <div style={{ display: "flex", justifyContent: "center", alignItems: "center", minHeight: "100vh" }}>
+        <div className="spinner spinner-lg" />
+      </div>
+    }>
+      <AnalyzePageContent />
+    </Suspense>
+  );
+}
+
+function AnalyzePageContent() {
+  const router = useRouter();
+  const searchParams = useSearchParams();
+  const contractId = searchParams.get("id");
+  const fromTab = searchParams.get("from") || "my-contracts";
+
+  const [currentUser, setCurrentUser] = useState<string | null>(null);
+  const [contract, setContract] = useState<ContractDoc | null>(null);
+  const [loadingContract, setLoadingContract] = useState(true);
+
+  // AI analysis state
   const [isAnalyzing, setIsAnalyzing] = useState(false);
   const [analysisProgress, setAnalysisProgress] = useState(0);
   const [analysisStep, setAnalysisStep] = useState("");
@@ -132,54 +170,56 @@ export default function AnalyzePage() {
   const [isChatLoading, setIsChatLoading] = useState(false);
   const chatEndRef = useRef<HTMLDivElement>(null);
 
-  // Monad state
-  const [monadResult, setMonadResult] = useState<MonadResult | null>(null);
-  const [isMonadLoading, setIsMonadLoading] = useState(false);
+  // Share party state
+  const [shareAddress, setShareAddress] = useState("");
+  const [isSharing, setIsSharing] = useState(false);
+
+  // Signing & deployment state
+  const [isSigning, setIsSigning] = useState(false);
+  const [isDeploying, setIsDeploying] = useState(false);
   const [expandedClause, setExpandedClause] = useState<number | null>(null);
 
-  const fileInputRef = useRef<HTMLInputElement>(null);
+  // Check user session and fetch contract details
+  useEffect(() => {
+    async function init() {
+      try {
+        const userRes = await fetch("/api/auth/me");
+        const userData = await userRes.json();
+        if (userData.authenticated && userData.address) {
+          setCurrentUser(userData.address.toLowerCase());
+        }
 
-  const handleFile = useCallback((f: File) => {
-    if (f.type !== "application/pdf" && !f.name.endsWith(".pdf")) {
-      setError("Please upload a PDF file.");
-      return;
+        if (contractId) {
+          const docRes = await fetch(`/api/contracts/${contractId}`);
+          const docData = await docRes.json();
+          if (docRes.ok && docData.success) {
+            setContract(docData.contract);
+          } else {
+            setError(docData.error || "Failed to load contract");
+          }
+        } else {
+          setError("No contract identifier specified.");
+        }
+      } catch (err) {
+        console.error("Initialization failed:", err);
+        setError("Failed to load contract details.");
+      } finally {
+        setLoadingContract(false);
+      }
     }
-    if (f.size > 20 * 1024 * 1024) {
-      setError("File too large. Max 20MB.");
-      return;
-    }
-    setFile(f);
-    setError(null);
-    setResult(null);
-    setMonadResult(null);
-    setChatMessages([]);
-  }, []);
+    init();
+  }, [contractId]);
 
-  const handleDrop = useCallback(
-    (e: React.DragEvent) => {
-      e.preventDefault();
-      setIsDragging(false);
-      const f = e.dataTransfer.files[0];
-      if (f) handleFile(f);
-    },
-    [handleFile]
-  );
 
   const runAnalysis = async () => {
-    if (!file) return;
+    if (!contract) return;
     setIsAnalyzing(true);
     setError(null);
-    setAnalysisProgress(5);
-    setAnalysisStep("📤 Uploading contract...");
+    setAnalysisProgress(10);
+    setAnalysisStep("📄 Reading contract file...");
 
     try {
-      const formData = new FormData();
-      formData.append("contract", file);
-
-      setAnalysisProgress(15);
-      setAnalysisStep("📄 Parsing PDF text...");
-
-      await new Promise((r) => setTimeout(r, 500));
+      await new Promise((r) => setTimeout(r, 400));
       setAnalysisProgress(30);
       setAnalysisStep("🤖 Running Summary Agent...");
 
@@ -188,18 +228,22 @@ export default function AnalyzePage() {
       setAnalysisStep("⚠️ Running Risk Analysis Agent...");
 
       const progressInterval = setInterval(() => {
-        setAnalysisProgress((p) => Math.min(p + 2, 85));
-      }, 500);
+        setAnalysisProgress((p) => Math.min(p + 3, 85));
+      }, 400);
 
       setAnalysisStep("🔍 Detecting Hidden Clauses...");
 
       const res = await fetch("/api/analyze", {
         method: "POST",
-        body: formData,
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          text: contract.text,
+          fileName: contract.name,
+          fileSize: contract.text.length,
+        }),
       });
 
       clearInterval(progressInterval);
-
       const data = await res.json();
 
       if (!res.ok || !data.success) {
@@ -207,17 +251,14 @@ export default function AnalyzePage() {
       }
 
       setAnalysisProgress(95);
-      setAnalysisStep("✅ Finalizing results...");
+      setAnalysisStep("✅ Analysis complete!");
       await new Promise((r) => setTimeout(r, 500));
 
       setResult(data);
       setAnalysisProgress(100);
       setActiveTab("summary");
-
-      // Auto-trigger Monad fingerprint
-      await storeOnMonad(file, data.summary?.contractType || "Contract");
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "Analysis failed. Please try again.");
+    } catch (err: any) {
+      setError(err.message || "AI Analysis failed.");
     } finally {
       setIsAnalyzing(false);
       setAnalysisProgress(0);
@@ -225,27 +266,158 @@ export default function AnalyzePage() {
     }
   };
 
-  const storeOnMonad = async (contractFile: File, contractType: string) => {
-    setIsMonadLoading(true);
-    try {
-      const fd = new FormData();
-      fd.append("contract", contractFile);
-      fd.append("contractType", contractType);
+  const handleSign = async () => {
+    if (!contract || !currentUser) return;
+    if (typeof (window as any).ethereum === "undefined") {
+      alert("Please connect MetaMask or another Ethereum wallet.");
+      return;
+    }
 
-      const res = await fetch("/api/monad", { method: "POST", body: fd });
-      const data = await res.json();
-      if (data.success) {
-        setMonadResult(data);
+    setIsSigning(true);
+    try {
+      const provider = new ethers.BrowserProvider((window as any).ethereum);
+      const accounts = await provider.send("eth_requestAccounts", []);
+      
+      if (accounts[0].toLowerCase() !== currentUser) {
+        throw new Error(`Please switch to address ${currentUser} in MetaMask to sign.`);
       }
-    } catch (e) {
-      console.error("Monad error:", e);
+
+      const signer = await provider.getSigner();
+      const binaryHash = ethers.getBytes(contract.contractHash);
+      const signature = await signer.signMessage(binaryHash);
+
+      const res = await fetch(`/api/contracts/${contract.ipfsHash}/sign`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ signature }),
+      });
+      const data = await res.json();
+
+      if (!res.ok || !data.success) throw new Error(data.error);
+
+      setContract(data.contract);
+      alert("Contract signed successfully!");
+    } catch (err: any) {
+      console.error("Signing failed:", err);
+      alert(err.message || "Signing failed.");
     } finally {
-      setIsMonadLoading(false);
+      setIsSigning(false);
+    }
+  };
+
+  const handleShare = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!contract || !shareAddress.trim()) return;
+
+    // Address regex
+    const evmRegex = /^0x[a-fA-F0-9]{40}$/;
+    if (!evmRegex.test(shareAddress.trim())) {
+      alert("Invalid EVM wallet address format.");
+      return;
+    }
+
+    setIsSharing(true);
+    try {
+      const res = await fetch(`/api/contracts/${contract.ipfsHash}`, {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ partyAddress: shareAddress.trim() }),
+      });
+      const data = await res.json();
+
+      if (!res.ok || !data.success) throw new Error(data.error);
+
+      setContract(data.contract);
+      setShareAddress("");
+      alert("Contract shared successfully!");
+    } catch (err: any) {
+      alert(err.message || "Failed to share contract.");
+    } finally {
+      setIsSharing(false);
+    }
+  };
+
+  const handleDeploy = async () => {
+    if (!contract) return;
+    if (typeof (window as any).ethereum === "undefined") {
+      alert("Please install MetaMask to deploy transactions on Monad.");
+      return;
+    }
+
+    setIsDeploying(true);
+    try {
+      const provider = new ethers.BrowserProvider((window as any).ethereum);
+      const signer = await provider.getSigner();
+
+      // Check current network chain ID
+      const network = await provider.getNetwork();
+      if (Number(network.chainId) !== MONAD_TESTNET.chainId) {
+        // Request network switch
+        try {
+          await provider.send("wallet_switchEthereumChain", [
+            { chainId: "0x" + MONAD_TESTNET.chainId.toString(16) },
+          ]);
+        } catch (switchError: any) {
+          // If network doesn't exist in MetaMask, add it
+          if (switchError.code === 4902) {
+            await provider.send("wallet_addEthereumChain", [
+              {
+                chainId: "0x" + MONAD_TESTNET.chainId.toString(16),
+                chainName: MONAD_TESTNET.name,
+                rpcUrls: [MONAD_TESTNET.rpcUrl],
+                nativeCurrency: { name: "MON", symbol: "MON", decimals: 18 },
+                blockExplorerUrls: [MONAD_TESTNET.explorerUrl],
+              },
+            ]);
+          } else {
+            throw switchError;
+          }
+        }
+      }
+
+      const registry = new ethers.Contract(
+        CONTRACT_REGISTRY_ADDRESS,
+        CONTRACT_REGISTRY_ABI,
+        signer
+      );
+
+      // Construct partySigs array of tuples
+      const partySigs = Object.entries(contract.signatures).map(([party, signature]) => ({
+        party,
+        signature,
+      }));
+
+      // Send register transaction to Monad Testnet contract
+      const tx = await registry.registerContract(
+        contract.contractHash,
+        partySigs,
+        contract.ipfsHash
+      );
+
+      const receipt = await tx.wait();
+
+      // Store transaction hash on backend
+      const res = await fetch(`/api/contracts/${contract.ipfsHash}/deploy`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ txHash: receipt.hash }),
+      });
+      const data = await res.json();
+
+      if (!res.ok || !data.success) throw new Error(data.error);
+
+      setContract(data.contract);
+      alert("Contract registered successfully on Monad Blockchain!");
+    } catch (err: any) {
+      console.error("Deployment failed:", err);
+      alert(err.message || "Transaction failed.");
+    } finally {
+      setIsDeploying(false);
     }
   };
 
   const sendChatMessage = async () => {
-    if (!chatInput.trim() || !result || isChatLoading) return;
+    if (!chatInput.trim() || !contract || isChatLoading) return;
 
     const userMsg: ChatMessage = { role: "user", content: chatInput, timestamp: new Date() };
     setChatMessages((prev) => [...prev, userMsg]);
@@ -260,7 +432,7 @@ export default function AnalyzePage() {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           message: chatInput,
-          contractText: result.contractText,
+          contractText: contract.text,
           chatHistory: chatMessages.slice(-6).map((m) => ({ role: m.role, content: m.content })),
         }),
       });
@@ -273,7 +445,7 @@ export default function AnalyzePage() {
     } catch (err) {
       const errMsg: ChatMessage = {
         role: "ai",
-        content: "Sorry, I encountered an error. Please try again.",
+        content: "Sorry, I encountered an error answering this question.",
         timestamp: new Date(),
       };
       setChatMessages((prev) => [...prev, errMsg]);
@@ -286,11 +458,42 @@ export default function AnalyzePage() {
   const suggestedQuestions = [
     "Can I terminate this agreement early?",
     "Who owns the intellectual property?",
-    "What happens if I miss a payment?",
     "What are my main liabilities?",
     "Explain this contract like I'm 15",
     "What should I negotiate?",
   ];
+
+  if (loadingContract) {
+    return (
+      <div className={styles.page}>
+        <div style={{ display: "flex", justifyContent: "center", alignItems: "center", minHeight: "100vh" }}>
+          <div className="spinner spinner-lg" />
+        </div>
+      </div>
+    );
+  }
+
+  if (error || !contract) {
+    return (
+      <div className={styles.page}>
+        <header className={styles.header}>
+          <div className={styles.headerInner}>
+            <Link href="/" className={styles.logo}>
+              <span>⚖️</span>
+              <span className={styles.logoText}>
+                Contract <span className={styles.logoBrand}>Copilot</span>
+              </span>
+            </Link>
+          </div>
+        </header>
+        <div className={styles.content} style={{ display: "flex", flexDirection: "column", alignItems: "center", padding: "100px 24px" }}>
+          <h2 style={{ marginBottom: "16px" }}>⚠️ Load Error</h2>
+          <p style={{ color: "var(--text-secondary)", marginBottom: "32px" }}>{error || "Contract not found."}</p>
+          <Link href="/" className="btn btn-primary">Go to Dashboard</Link>
+        </div>
+      </div>
+    );
+  }
 
   return (
     <div className={styles.page}>
@@ -304,138 +507,203 @@ export default function AnalyzePage() {
             </span>
             <span className={styles.logoBadge}>AI</span>
           </Link>
-          {result && (
-            <div className={styles.headerFile}>
-              <span className={styles.headerFileIcon}>📄</span>
-              <span className={styles.headerFileName}>{result.fileName}</span>
-              {monadResult && (
-                <span className={styles.headerMonad}>
-                  ⛓️ On-chain
-                </span>
-              )}
-            </div>
-          )}
-          {result && (
-            <button
-              className="btn btn-secondary"
-              onClick={() => {
-                setResult(null);
-                setFile(null);
-                setMonadResult(null);
-                setChatMessages([]);
-              }}
-            >
-              + New Contract
-            </button>
-          )}
+
+          <div className={styles.headerFile}>
+            <span className={styles.headerFileIcon}>📄</span>
+            <span className={styles.headerFileName}>{contract.name}</span>
+            {contract.pushedOnChain && (
+              <span className={styles.headerMonad}>
+                ⛓️ On-chain (Confirmed)
+              </span>
+            )}
+          </div>
+
+          <Link href="/" className="btn btn-secondary">
+            ← Vault Dashboard
+          </Link>
         </div>
       </header>
 
       <div className={styles.content}>
-        {!result ? (
-          /* ─── Upload View ─── */
+        {/* Loading / Processing View */}
+        {isAnalyzing && (
           <div className={styles.uploadView}>
-            <div className={styles.uploadHeader}>
-              <h1>
-                Analyze Your <span className="gradient-text">Contract</span>
-              </h1>
-              <p>Upload any PDF contract for instant AI-powered analysis</p>
-            </div>
-
-            {/* Drop Zone */}
-            <div
-              className={`${styles.dropZone} ${isDragging ? styles.dragging : ""} ${file ? styles.hasFile : ""}`}
-              onDragOver={(e) => { e.preventDefault(); setIsDragging(true); }}
-              onDragLeave={() => setIsDragging(false)}
-              onDrop={handleDrop}
-              onClick={() => !file && fileInputRef.current?.click()}
-            >
-              <input
-                ref={fileInputRef}
-                type="file"
-                accept=".pdf,application/pdf"
-                onChange={(e) => e.target.files?.[0] && handleFile(e.target.files[0])}
-                style={{ display: "none" }}
-              />
-
-              {!file ? (
-                <div className={styles.dropContent}>
-                  <div className={styles.dropIcon}>📤</div>
-                  <div className={styles.dropTitle}>Drop your contract here</div>
-                  <div className={styles.dropSubtitle}>or click to browse</div>
-                  <div className={styles.dropHint}>Supports PDF · Max 20MB</div>
-                  <div className={styles.dropTypes}>
-                    {["Employment", "NDA", "Rental", "Service", "Vendor"].map((t) => (
-                      <span key={t} className={styles.dropType}>{t}</span>
-                    ))}
-                  </div>
-                </div>
-              ) : (
-                <div className={styles.filePreview}>
-                  <div className={styles.fileIcon}>📄</div>
-                  <div className={styles.fileInfo}>
-                    <div className={styles.fileName}>{file.name}</div>
-                    <div className={styles.fileSize}>{(file.size / 1024).toFixed(1)} KB · PDF</div>
-                  </div>
-                  <button
-                    className={styles.fileRemove}
-                    onClick={(e) => { e.stopPropagation(); setFile(null); }}
-                  >
-                    ✕
-                  </button>
-                </div>
-              )}
-            </div>
-
-            {error && (
-              <div className={styles.errorBox}>
-                ⚠️ {error}
+            <div className={`glass-card ${styles.progressCard}`} style={{ maxWidth: "600px", margin: "100px auto" }}>
+              <div className={styles.progressHeader}>
+                <div className={styles.progressStep}>{analysisStep}</div>
+                <div className={styles.progressPct}>{analysisProgress}%</div>
               </div>
-            )}
-
-            {/* Analysis Progress */}
-            {isAnalyzing && (
-              <div className={`glass-card ${styles.progressCard}`}>
-                <div className={styles.progressHeader}>
-                  <div className={styles.progressStep}>{analysisStep}</div>
-                  <div className={styles.progressPct}>{analysisProgress}%</div>
-                </div>
-                <div className={styles.progressBar}>
-                  <div
-                    className={styles.progressFill}
-                    style={{ width: `${analysisProgress}%` }}
-                  />
-                </div>
-                <div className={styles.progressAgents}>
-                  {[
-                    { label: "Summary Agent", done: analysisProgress > 40 },
-                    { label: "Risk Agent", done: analysisProgress > 60 },
-                    { label: "Clause Agent", done: analysisProgress > 75 },
-                    { label: "Monad Fingerprint", done: analysisProgress >= 100 },
-                  ].map((a) => (
-                    <div key={a.label} className={`${styles.progressAgent} ${a.done ? styles.agentDone : ""}`}>
-                      <span>{a.done ? "✓" : <span className={styles.agentSpinner} />}</span>
-                      {a.label}
-                    </div>
-                  ))}
-                </div>
+              <div className={styles.progressBar}>
+                <div className={styles.progressFill} style={{ width: `${analysisProgress}%` }} />
               </div>
-            )}
-
-            {file && !isAnalyzing && (
-              <button className={`btn btn-primary ${styles.analyzeBtn}`} onClick={runAnalysis}>
-                ⚡ Analyze Contract
-              </button>
-            )}
-
-            {/* Sample contracts hint */}
-            <div className={styles.sampleHint}>
-              <span className={styles.sampleHintIcon}>💡</span>
-              Try with any PDF contract: employment offer letters, NDAs, rental agreements, freelance contracts.
             </div>
           </div>
-        ) : (
-          /* ─── Results View ─── */
+        )}
+
+        {/* Minimal Contract Details & AI Trigger View */}
+        {!result && !isAnalyzing && contract && (
+          <div className="animate-fade-in" style={{ maxWidth: "1000px", margin: "0 auto" }}>
+            <div className={styles.detailsContainer}>
+              {/* Left Column: Core contract overview & AI call to action */}
+              <div className={styles.detailsMain}>
+                <div className={`glass-card ${styles.detailsCard}`}>
+                  <h2 className={styles.detailsCardTitle}>📄 Document Metadata</h2>
+                  <p className={styles.detailsCardDesc}>
+                    This contract has been securely uploaded to IPFS. You can view minimal metadata and sign-off signatures below, or run the AI analysis to explore the full terms.
+                  </p>
+
+                  <div className={styles.infoRows}>
+                    <div className={styles.infoRow}>
+                      <span className={styles.infoLabel}>Document Name</span>
+                      <span className={styles.infoValue} style={{ fontWeight: 600, color: "#fff" }}>{contract.name}</span>
+                    </div>
+                    <div className={styles.infoRow}>
+                      <span className={styles.infoLabel}>Upload Date</span>
+                      <span className={styles.infoValue}>{new Date(contract.uploadedAt).toLocaleString()}</span>
+                    </div>
+                    <div className={styles.infoRow}>
+                      <span className={styles.infoLabel}>Uploaded By (Creator)</span>
+                      <span className={styles.infoValue} style={{ fontFamily: "monospace", fontSize: "0.82rem" }}>
+                        {contract.uploadedBy}
+                      </span>
+                    </div>
+                    <div className={styles.infoRow}>
+                      <span className={styles.infoLabel}>SHA-256 Hash</span>
+                      <span className={styles.infoValue} style={{ fontFamily: "monospace", fontSize: "0.82rem", wordBreak: "break-all" }}>
+                        {contract.contractHash}
+                      </span>
+                    </div>
+                    <div className={styles.infoRow}>
+                      <span className={styles.infoLabel}>IPFS CID Hash</span>
+                      <span className={styles.infoValue} style={{ fontFamily: "monospace", fontSize: "0.82rem", wordBreak: "break-all" }}>
+                        {contract.ipfsHash}
+                      </span>
+                    </div>
+                  </div>
+                </div>
+
+                {/* AI Analysis CTA Box */}
+                <div className={styles.analyseCTA}>
+                  <div style={{ fontSize: "2.5rem" }}>🤖</div>
+                  <h3 className={styles.analyseCTATitle}>AI Legal Analysis</h3>
+                  <p className={styles.analyseCTADesc}>
+                    Run our specialized Gemini AI models to analyze this contract. This will extract key legal terms, generate an interactive summary, calculate a risk rating, discover hidden pitfalls, and open a co-pilot chat directly trained on the contract.
+                  </p>
+                  <button className={styles.analyseCTAButton} onClick={runAnalysis}>
+                    ⚡ Run AI Analysis
+                  </button>
+                </div>
+              </div>
+
+              {/* Right Column: Contextual actions depending on which page we came from */}
+              <div style={{ display: "flex", flexDirection: "column", gap: "24px" }}>
+                {/* Vault Parties & Sign-offs (Always visible to track status) */}
+                <div className="glass-card" style={{ padding: "28px" }}>
+                  <h3 style={{ marginBottom: "20px" }}>Vault Parties & Sign-offs</h3>
+                  <div className={styles.infoRows}>
+                    {contract.parties.map((party) => {
+                      const isSigned = !!contract.signatures[party.toLowerCase()];
+                      return (
+                        <div key={party} className={styles.infoRow} style={{ padding: "12px 0", borderBottom: "1px solid var(--border-glass)" }}>
+                          <span style={{ fontFamily: "monospace", fontSize: "0.85rem" }}>
+                            {party.slice(0, 10)}...{party.slice(-8)}
+                            {party.toLowerCase() === contract.uploadedBy.toLowerCase() && " (Creator)"}
+                          </span>
+                          <span style={{ fontWeight: 600, color: isSigned ? "#10b981" : "#f59e0b" }}>
+                            {isSigned ? "✓ Signed" : "⏳ Pending"}
+                          </span>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                {/* Conditional Action 1: Sign document & Invite party (If from my-contracts or pending or default upload) */}
+                {(fromTab === "my-contracts" || fromTab === "pending" || fromTab === "upload") && (
+                  <>
+                    {currentUser && contract.parties.some(p => p.toLowerCase() === currentUser) && (
+                      <div className="glass-card" style={{ padding: "28px" }}>
+                        <h3 style={{ marginBottom: "16px" }}>Your Signature Action</h3>
+                        {contract.signatures[currentUser] ? (
+                          <div style={{ color: "#10b981", fontWeight: 600, display: "flex", alignItems: "center", gap: "8px" }}>
+                            <span>✓ You have signed this contract</span>
+                          </div>
+                        ) : (
+                          <button className="btn btn-primary" style={{ width: "100%" }} onClick={handleSign} disabled={isSigning}>
+                            {isSigning ? "Signing..." : "✍️ Sign Contract via Wallet"}
+                          </button>
+                        )}
+                      </div>
+                    )}
+
+                    <div className="glass-card" style={{ padding: "28px" }}>
+                      <h3 style={{ marginBottom: "16px" }}>Add Party / Send Document</h3>
+                      <p style={{ fontSize: "0.82rem", color: "var(--text-secondary)", marginBottom: "20px" }}>
+                        Input another party's wallet address to invite them to sign.
+                      </p>
+                      <form onSubmit={handleShare} style={{ display: "flex", gap: "12px" }}>
+                        <input
+                          className="input"
+                          placeholder="0x..."
+                          value={shareAddress}
+                          onChange={(e) => setShareAddress(e.target.value)}
+                          disabled={isSharing}
+                          style={{ flex: 1 }}
+                        />
+                        <button className="btn btn-secondary" type="submit" disabled={isSharing || !shareAddress.trim()}>
+                          {isSharing ? "Adding..." : "Add"}
+                        </button>
+                      </form>
+                    </div>
+                  </>
+                )}
+
+                {/* Conditional Action 2: Push to Monad Blockchain (If from ready-to-deploy tab) */}
+                {fromTab === "deploy" && (
+                  <div className="glass-card" style={{ padding: "28px" }}>
+                    <h3 style={{ marginBottom: "16px" }}>Register on Monad Blockchain</h3>
+                    {contract.pushedOnChain ? (
+                      <div>
+                        <div style={{ color: "#10b981", fontWeight: 600, marginBottom: "12px" }}>✓ Immutably registered on Monad Testnet!</div>
+                        <div className={styles.infoRows}>
+                          <div className={styles.infoRow}>
+                            <span className={styles.infoLabel}>Transaction Hash</span>
+                            <a
+                              href={`${MONAD_TESTNET.explorerUrl}/tx/${contract.txHash}`}
+                              target="_blank"
+                              rel="noreferrer"
+                              className="mono"
+                              style={{ color: "var(--primary-light)", fontSize: "0.78rem" }}
+                            >
+                              {contract.txHash?.slice(0, 12)}...{contract.txHash?.slice(-8)}
+                            </a>
+                          </div>
+                        </div>
+                      </div>
+                    ) : (
+                      <div>
+                        <p style={{ fontSize: "0.82rem", color: "var(--text-secondary)", marginBottom: "20px" }}>
+                          Requires at least **2 signatures** to register. Currently has **{Object.keys(contract.signatures).length}**.
+                        </p>
+                        <button
+                          className="btn btn-primary"
+                          style={{ width: "100%" }}
+                          disabled={Object.keys(contract.signatures).length < 2 || isDeploying}
+                          onClick={handleDeploy}
+                        >
+                          {isDeploying ? "Registering on chain..." : "🚀 Push to Monad Blockchain"}
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                )}
+              </div>
+            </div>
+          </div>
+        )}
+
+        {/* Results / Analysis View */}
+        {result && !isAnalyzing && (
           <div className={styles.resultsView}>
             {/* Risk Score Banner */}
             <div className={`glass-card ${styles.riskBanner}`}>
@@ -445,9 +713,8 @@ export default function AnalyzePage() {
                 <div className={styles.riskBannerSummary}>{result.summary.oneLinerSummary}</div>
                 <div className={styles.riskBannerMeta}>
                   <span>📅 {result.summary.duration}</span>
-                  <span>👥 {result.summary.parties.length} parties</span>
-                  <span>🔍 {result.hiddenClauses.totalFound} hidden clauses</span>
-                  {monadResult && <span>⛓️ On Monad</span>}
+                  <span>👥 {contract.parties.length} Party{contract.parties.length !== 1 ? "ies" : ""}</span>
+                  <span>✍️ {Object.keys(contract.signatures).length} Signed</span>
                 </div>
               </div>
               <div className={styles.riskBannerRight}>
@@ -465,7 +732,7 @@ export default function AnalyzePage() {
                 { id: "risk", label: "⚠️ Risk", count: result.risk.riskFactors.length },
                 { id: "clauses", label: "🔍 Hidden Clauses", count: result.hiddenClauses.totalFound },
                 { id: "chat", label: "💬 Ask Anything", count: null },
-                { id: "blockchain", label: "⛓️ Blockchain", count: null },
+                { id: "blockchain", label: "⛓️ Multig-Sig & Monad", count: null },
               ].map((tab) => (
                 <button
                   key={tab.id}
@@ -480,14 +747,12 @@ export default function AnalyzePage() {
               ))}
             </div>
 
-            {/* ─── Tab Content ─── */}
+            {/* Tab Panels */}
             <div className={styles.tabContent}>
-
               {/* SUMMARY TAB */}
               {activeTab === "summary" && (
                 <div className={`${styles.tabPanel} animate-fade-in`}>
                   <div className={styles.summaryGrid}>
-                    {/* Parties */}
                     <div className={`glass-card ${styles.summaryCard}`}>
                       <div className={styles.summaryCardTitle}>👥 Parties Involved</div>
                       <div className={styles.partiesList}>
@@ -503,7 +768,6 @@ export default function AnalyzePage() {
                       </div>
                     </div>
 
-                    {/* Duration */}
                     <div className={`glass-card ${styles.summaryCard}`}>
                       <div className={styles.summaryCardTitle}>📅 Duration & Dates</div>
                       <div className={styles.infoRows}>
@@ -516,17 +780,12 @@ export default function AnalyzePage() {
                           <span className={styles.infoValue}>{result.summary.startDate}</span>
                         </div>
                         <div className={styles.infoRow}>
-                          <span className={styles.infoLabel}>End Date</span>
-                          <span className={styles.infoValue}>{result.summary.endDate}</span>
-                        </div>
-                        <div className={styles.infoRow}>
                           <span className={styles.infoLabel}>Notice Period</span>
                           <span className={styles.infoValue}>{result.summary.terminationNotice}</span>
                         </div>
                       </div>
                     </div>
 
-                    {/* Financial */}
                     <div className={`glass-card ${styles.summaryCard}`}>
                       <div className={styles.summaryCardTitle}>💰 Financial Terms</div>
                       <div className={styles.infoRows}>
@@ -536,14 +795,11 @@ export default function AnalyzePage() {
                         </div>
                         <div className={styles.infoRow}>
                           <span className={styles.infoLabel}>Penalties</span>
-                          <span className={styles.infoValue} style={{ color: result.summary.penalties !== "None mentioned" ? "#fca5a5" : "#6ee7b7" }}>
-                            {result.summary.penalties}
-                          </span>
+                          <span className={styles.infoValue}>{result.summary.penalties}</span>
                         </div>
                       </div>
                     </div>
 
-                    {/* Legal */}
                     <div className={`glass-card ${styles.summaryCard}`}>
                       <div className={styles.summaryCardTitle}>⚖️ Legal Framework</div>
                       <div className={styles.infoRows}>
@@ -557,21 +813,6 @@ export default function AnalyzePage() {
                         </div>
                       </div>
                     </div>
-
-                    {/* Key Dates */}
-                    {result.summary.keyDates.length > 0 && (
-                      <div className={`glass-card ${styles.summaryCard} ${styles.summaryCardFull}`}>
-                        <div className={styles.summaryCardTitle}>🗓️ Key Dates & Deadlines</div>
-                        <div className={styles.keyDatesList}>
-                          {result.summary.keyDates.map((d, i) => (
-                            <div key={i} className={styles.keyDate}>
-                              <span className={styles.keyDateDot} />
-                              {d}
-                            </div>
-                          ))}
-                        </div>
-                      </div>
-                    )}
                   </div>
                 </div>
               )}
@@ -586,23 +827,12 @@ export default function AnalyzePage() {
                     <div className={styles.riskSummaryBox}>
                       <div className={styles.riskSummaryTitle}>Risk Overview</div>
                       <p className={styles.riskSummaryText}>{result.risk.summary}</p>
-                      <div className={styles.riskBreakdown}>
-                        {["high", "medium", "low"].map((s) => {
-                          const count = result.risk.riskFactors.filter((f) => f.severity === s).length;
-                          return count > 0 ? (
-                            <div key={s} className={styles.riskBreakdownItem}>
-                              <SeverityBadge severity={s as "high" | "medium" | "low"} />
-                              <span className={styles.riskBreakdownCount}>{count} factor{count !== 1 ? "s" : ""}</span>
-                            </div>
-                          ) : null;
-                        })}
-                      </div>
                     </div>
                   </div>
 
                   <div className={styles.riskFactors}>
                     {result.risk.riskFactors.map((f, i) => (
-                      <div key={i} className={`glass-card ${styles.riskFactor}`} style={{ animationDelay: `${i * 0.08}s` }}>
+                      <div key={i} className={`glass-card ${styles.riskFactor}`}>
                         <div className={styles.riskFactorHeader}>
                           <div className={styles.riskFactorLeft}>
                             <SeverityBadge severity={f.severity} />
@@ -611,12 +841,6 @@ export default function AnalyzePage() {
                           <h3 className={styles.riskFactorTitle}>{f.title}</h3>
                         </div>
                         <p className={styles.riskFactorDesc}>{f.description}</p>
-                        {f.clause && (
-                          <div className={styles.riskFactorClause}>
-                            <span className={styles.riskFactorClauseLabel}>Relevant clause:</span>
-                            <span className={styles.riskFactorClauseText}>"{f.clause}"</span>
-                          </div>
-                        )}
                       </div>
                     ))}
                   </div>
@@ -627,22 +851,8 @@ export default function AnalyzePage() {
               {activeTab === "clauses" && (
                 <div className={`${styles.tabPanel} animate-fade-in`}>
                   <div className={styles.clausesHeader}>
-                    <div className={styles.clausesStat}>
-                      <span className={styles.clausesStatNum}>{result.hiddenClauses.totalFound}</span>
-                      <span className={styles.clausesStatLabel}>Hidden Clauses Found</span>
-                    </div>
-                    <div className={styles.clausesStat}>
-                      <span className={styles.clausesStatNum} style={{ color: "#fca5a5" }}>
-                        {result.hiddenClauses.criticalCount}
-                      </span>
-                      <span className={styles.clausesStatLabel}>Critical</span>
-                    </div>
-                    <div className={styles.clausesInfo}>
-                      <span className={styles.clausesInfoIcon}>💡</span>
-                      These are clauses most people miss when signing. Each one could significantly impact your rights.
-                    </div>
+                    <h2>{result.hiddenClauses.totalFound} Hidden Clauses Detected</h2>
                   </div>
-
                   <div className={styles.clausesList}>
                     {result.hiddenClauses.clauses.map((c, i) => (
                       <div
@@ -653,27 +863,16 @@ export default function AnalyzePage() {
                         <div className={styles.clauseHeader}>
                           <div className={styles.clauseLeft}>
                             <SeverityBadge severity={c.severity} />
-                            <span className={styles.clauseType}>{c.type.replace(/-/g, " ")}</span>
+                            <span className={styles.clauseType}>{c.type}</span>
                           </div>
                           <h3 className={styles.clauseTitle}>{c.title}</h3>
-                          <span className={styles.clauseLocation}>{c.pageHint}</span>
                           <span className={styles.clauseChevron}>{expandedClause === i ? "▲" : "▼"}</span>
                         </div>
-
                         {expandedClause === i && (
                           <div className={styles.clauseBody}>
-                            <div className={styles.clauseExcerpt}>
-                              <div className={styles.clauseExcerptLabel}>Contract says:</div>
-                              <blockquote className={styles.clauseExcerptText}>"{c.excerpt}"</blockquote>
-                            </div>
-                            <div className={styles.clauseExplain}>
-                              <div className={styles.clauseExplainLabel}>What this means for you:</div>
-                              <p>{c.explanation}</p>
-                            </div>
-                            <div className={styles.clauseRecommend}>
-                              <div className={styles.clauseRecommendLabel}>💡 Recommendation</div>
-                              <p>{c.recommendation}</p>
-                            </div>
+                            <p><strong>Contract Quote:</strong> "{c.excerpt}"</p>
+                            <p><strong>Explanation:</strong> {c.explanation}</p>
+                            <p><strong>Recommendation:</strong> {c.recommendation}</p>
                           </div>
                         )}
                       </div>
@@ -690,17 +889,10 @@ export default function AnalyzePage() {
                       {chatMessages.length === 0 && (
                         <div className={styles.chatEmpty}>
                           <div className={styles.chatEmptyIcon}>💬</div>
-                          <div className={styles.chatEmptyTitle}>Ask anything about your contract</div>
-                          <p className={styles.chatEmptyDesc}>I&apos;ll answer based on the actual contract text.</p>
+                          <div className={styles.chatEmptyTitle}>Ask AI Anything About This Contract</div>
                           <div className={styles.suggestedQuestions}>
                             {suggestedQuestions.map((q, i) => (
-                              <button
-                                key={i}
-                                className={styles.suggestedQuestion}
-                                onClick={() => {
-                                  setChatInput(q);
-                                }}
-                              >
+                              <button key={i} className={styles.suggestedQuestion} onClick={() => setChatInput(q)}>
                                 {q}
                               </button>
                             ))}
@@ -709,22 +901,10 @@ export default function AnalyzePage() {
                       )}
 
                       {chatMessages.map((msg, i) => (
-                        <div
-                          key={i}
-                          className={`${styles.chatMsg} ${msg.role === "user" ? styles.chatMsgUser : styles.chatMsgAi}`}
-                        >
-                          <div className={styles.chatMsgAvatar}>
-                            {msg.role === "user" ? "👤" : "⚖️"}
-                          </div>
+                        <div key={i} className={`${styles.chatMsg} ${msg.role === "user" ? styles.chatMsgUser : styles.chatMsgAi}`}>
+                          <div className={styles.chatMsgAvatar}>{msg.role === "user" ? "👤" : "⚖️"}</div>
                           <div className={styles.chatMsgContent}>
-                            <div className={styles.chatMsgText}>
-                              {msg.content.split("\n").map((line, j) => (
-                                <span key={j}>{line}<br /></span>
-                              ))}
-                            </div>
-                            <div className={styles.chatMsgTime}>
-                              {msg.timestamp.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}
-                            </div>
+                            <div className={styles.chatMsgText}>{msg.content}</div>
                           </div>
                         </div>
                       ))}
@@ -732,127 +912,139 @@ export default function AnalyzePage() {
                       {isChatLoading && (
                         <div className={`${styles.chatMsg} ${styles.chatMsgAi}`}>
                           <div className={styles.chatMsgAvatar}>⚖️</div>
-                          <div className={styles.chatTyping}>
-                            <span /><span /><span />
-                          </div>
+                          <div className={styles.chatTyping}><span /><span /><span /></div>
                         </div>
                       )}
-
                       <div ref={chatEndRef} />
                     </div>
 
                     <div className={styles.chatInputArea}>
                       <input
                         className={`input ${styles.chatInput}`}
-                        placeholder="Ask anything about your contract..."
+                        placeholder="Ask your co-pilot..."
                         value={chatInput}
                         onChange={(e) => setChatInput(e.target.value)}
-                        onKeyDown={(e) => e.key === "Enter" && !e.shiftKey && sendChatMessage()}
+                        onKeyDown={(e) => e.key === "Enter" && sendChatMessage()}
                         disabled={isChatLoading}
                       />
-                      <button
-                        className={`btn btn-primary ${styles.chatSend}`}
-                        onClick={sendChatMessage}
-                        disabled={isChatLoading || !chatInput.trim()}
-                      >
-                        {isChatLoading ? <span className="spinner" /> : "Send →"}
+                      <button className="btn btn-primary" onClick={sendChatMessage} disabled={isChatLoading || !chatInput.trim()}>
+                        Send
                       </button>
                     </div>
                   </div>
                 </div>
               )}
 
-              {/* BLOCKCHAIN TAB */}
+              {/* MULTI-SIG & BLOCKCHAIN TAB */}
               {activeTab === "blockchain" && (
                 <div className={`${styles.tabPanel} animate-fade-in`}>
                   <div className={styles.blockchainView}>
-                    <div className={styles.blockchainHeader}>
-                      <div className={styles.blockchainIcon}>⛓️</div>
-                      <h2>Monad Blockchain Fingerprint</h2>
-                      <p>Your contract hash has been permanently recorded on Monad blockchain</p>
+                    <div className={styles.blockchainHeader} style={{ textAlign: "left", marginBottom: "32px" }}>
+                      <h2>Multi-Signature Workspace & Blockchain Push</h2>
+                      <p style={{ color: "var(--text-secondary)" }}>
+                        Coordinate signatures with other parties. Once 2 or more parties have signed, register the final legal document securely on Monad.
+                      </p>
                     </div>
 
-                    {isMonadLoading && (
-                      <div className={`glass-card ${styles.monadLoading}`}>
-                        <div className="spinner spinner-lg" />
-                        <div>Storing fingerprint on Monad testnet...</div>
-                      </div>
-                    )}
-
-                    {monadResult && !isMonadLoading && (
-                      <div className={styles.monadResult}>
-                        <div className={`glass-card ${styles.monadResultCard}`}>
-                          <div className={styles.monadResultStatus}>
-                            <span className={styles.monadResultDot} />
-                            <span style={{ color: "#10b981", fontWeight: 600 }}>
-                              {monadResult.isMock ? "✓ Simulated (Add MONAD_PRIVATE_KEY for real tx)" : "✓ Confirmed on Monad Testnet"}
-                            </span>
-                          </div>
-
-                          <div className={styles.monadResultRows}>
-                            <div className={styles.monadResultRow}>
-                              <span className={styles.monadResultLabel}>Contract Hash (SHA-256)</span>
-                              <span className={`${styles.monadResultValue} mono`}>
-                                {monadResult.contractHash}
-                              </span>
-                            </div>
-                            <div className={styles.monadResultRow}>
-                              <span className={styles.monadResultLabel}>Transaction Hash</span>
-                              <span className={`${styles.monadResultValue} mono`}>
-                                {monadResult.txHash.slice(0, 24)}...{monadResult.txHash.slice(-8)}
-                              </span>
-                            </div>
-                            <div className={styles.monadResultRow}>
-                              <span className={styles.monadResultLabel}>Block Number</span>
-                              <span className={styles.monadResultValue}>#{monadResult.blockNumber.toLocaleString()}</span>
-                            </div>
-                            <div className={styles.monadResultRow}>
-                              <span className={styles.monadResultLabel}>Gas Used</span>
-                              <span className={styles.monadResultValue}>{parseInt(monadResult.gasUsed).toLocaleString()}</span>
-                            </div>
-                            <div className={styles.monadResultRow}>
-                              <span className={styles.monadResultLabel}>Network</span>
-                              <span className={styles.monadResultValue}>Monad Testnet (Chain ID: 10143)</span>
-                            </div>
-                            <div className={styles.monadResultRow}>
-                              <span className={styles.monadResultLabel}>Timestamp</span>
-                              <span className={styles.monadResultValue}>
-                                {new Date(monadResult.timestamp).toLocaleString()}
-                              </span>
-                            </div>
-                          </div>
-
-                          <a
-                            href={monadResult.explorerUrl}
-                            target="_blank"
-                            rel="noopener noreferrer"
-                            className={`btn btn-secondary ${styles.monadExplorerBtn}`}
-                          >
-                            🔗 View on Monad Explorer →
-                          </a>
+                    <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: "40px", alignItems: "start" }}>
+                      {/* Left: Signature status list */}
+                      <div className="glass-card" style={{ padding: "28px" }}>
+                        <h3 style={{ marginBottom: "20px" }}>Vault Parties & Sign-offs</h3>
+                        <div className={styles.infoRows}>
+                          {contract.parties.map((party) => {
+                            const isSigned = !!contract.signatures[party.toLowerCase()];
+                            return (
+                              <div key={party} className={styles.infoRow} style={{ padding: "12px 0", borderBottom: "1px solid var(--border-glass)" }}>
+                                <span style={{ fontFamily: "monospace", fontSize: "0.85rem" }}>
+                                  {party.slice(0, 10)}...{party.slice(-8)}
+                                  {party.toLowerCase() === contract.uploadedBy.toLowerCase() && " (Creator)"}
+                                </span>
+                                <span style={{ fontWeight: 600, color: isSigned ? "#10b981" : "#f59e0b" }}>
+                                  {isSigned ? "✓ Signed" : "⏳ Pending"}
+                                </span>
+                              </div>
+                            );
+                          })}
                         </div>
 
-                        <div className={`glass-card ${styles.monadExplainCard}`}>
-                          <h3>Why This Matters</h3>
-                          <div className={styles.monadFeatures}>
-                            {[
-                              { icon: "🔒", title: "Tamper Detection", desc: "Any modification to the contract changes its SHA-256 hash, instantly detectable." },
-                              { icon: "⏰", title: "Proof of Existence", desc: "The Monad block timestamp proves this contract existed at this exact moment in time." },
-                              { icon: "📜", title: "Immutable Record", desc: "Once on Monad blockchain, this fingerprint cannot be deleted or altered. Ever." },
-                              { icon: "⚡", title: "Monad Speed", desc: "10,000 TPS with instant finality — your contract is secured in milliseconds." },
-                            ].map((f, i) => (
-                              <div key={i} className={styles.monadFeature}>
-                                <span className={styles.monadFeatureIcon}>{f.icon}</span>
-                                <div>
-                                  <div className={styles.monadFeatureTitle}>{f.title}</div>
-                                  <div className={styles.monadFeatureDesc}>{f.desc}</div>
+                        {/* Sign actions */}
+                        {currentUser && contract.parties.some(p => p.toLowerCase() === currentUser) && (
+                          <div style={{ marginTop: "24px" }}>
+                            {contract.signatures[currentUser] ? (
+                              <div style={{ color: "#10b981", fontWeight: 600, display: "flex", alignItems: "center", gap: "8px" }}>
+                                <span>✓ You have signed this contract</span>
+                              </div>
+                            ) : (
+                              <button className="btn btn-primary" style={{ width: "100%" }} onClick={handleSign} disabled={isSigning}>
+                                {isSigning ? "Signing..." : "✍️ Sign Contract via Wallet"}
+                              </button>
+                            )}
+                          </div>
+                        )}
+                      </div>
+
+                      {/* Right: Share / Add Party & Blockchain Push */}
+                      <div style={{ display: "flex", flexDirection: "column", gap: "24px" }}>
+                        {/* Share */}
+                        <div className="glass-card" style={{ padding: "28px" }}>
+                          <h3 style={{ marginBottom: "16px" }}>Add Party / Send Document</h3>
+                          <p style={{ fontSize: "0.82rem", color: "var(--text-secondary)", marginBottom: "20px" }}>
+                            Input another party's wallet address to invite them to sign.
+                          </p>
+                          <form onSubmit={handleShare} style={{ display: "flex", gap: "12px" }}>
+                            <input
+                              className="input"
+                              placeholder="0x..."
+                              value={shareAddress}
+                              onChange={(e) => setShareAddress(e.target.value)}
+                              disabled={isSharing}
+                              style={{ flex: 1 }}
+                            />
+                            <button className="btn btn-secondary" type="submit" disabled={isSharing || !shareAddress.trim()}>
+                              {isSharing ? "Adding..." : "Add"}
+                            </button>
+                          </form>
+                        </div>
+
+                        {/* Monad Chain Push */}
+                        <div className="glass-card" style={{ padding: "28px" }}>
+                          <h3 style={{ marginBottom: "16px" }}>Register on Monad Blockchain</h3>
+                          {contract.pushedOnChain ? (
+                            <div>
+                              <div style={{ color: "#10b981", fontWeight: 600, marginBottom: "12px" }}>✓ Immutably registered on Monad Testnet!</div>
+                              <div className={styles.infoRows}>
+                                <div className={styles.infoRow}>
+                                  <span className={styles.infoLabel}>Transaction Hash</span>
+                                  <a
+                                    href={`${MONAD_TESTNET.explorerUrl}/tx/${contract.txHash}`}
+                                    target="_blank"
+                                    rel="noreferrer"
+                                    className="mono"
+                                    style={{ color: "var(--primary-light)", fontSize: "0.78rem" }}
+                                  >
+                                    {contract.txHash?.slice(0, 12)}...{contract.txHash?.slice(-8)}
+                                  </a>
                                 </div>
                               </div>
-                            ))}
-                          </div>
+                            </div>
+                          ) : (
+                            <div>
+                              <p style={{ fontSize: "0.82rem", color: "var(--text-secondary)", marginBottom: "20px" }}>
+                                Requires at least **2 signatures** to register. Currently has **{Object.keys(contract.signatures).length}**.
+                              </p>
+                              <button
+                                className="btn btn-primary"
+                                style={{ width: "100%" }}
+                                disabled={Object.keys(contract.signatures).length < 2 || isDeploying}
+                                onClick={handleDeploy}
+                              >
+                                {isDeploying ? "Registering on chain..." : "🚀 Push to Monad Blockchain"}
+                              </button>
+                            </div>
+                          )}
                         </div>
                       </div>
-                    )}
+                    </div>
                   </div>
                 </div>
               )}

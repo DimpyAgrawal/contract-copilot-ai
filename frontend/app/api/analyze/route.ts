@@ -10,29 +10,43 @@ export const maxDuration = 60;
 
 export async function POST(req: NextRequest) {
   try {
-    const formData = await req.formData();
-    const file = formData.get("contract") as File | null;
-
-    if (!file) {
-      return NextResponse.json({ error: "No file uploaded" }, { status: 400 });
-    }
-
-    const fileBuffer = Buffer.from(await file.arrayBuffer());
-
-    // Extract text from PDF
     let contractText = "";
-    try {
-    // pdf-parse is in serverExternalPackages so we can require it directly
-    // eslint-disable-next-line @typescript-eslint/no-require-imports
-    const pdfParseModule = require("pdf-parse");
-    // Handle both CJS default export and named export
-    const pdfParse = pdfParseModule.default || pdfParseModule;
-    const pdfData = await pdfParse(fileBuffer);
-    contractText = pdfData.text;
-    } catch (pdfError) {
-      console.error("PDF parse error:", pdfError);
-      // Fallback: try reading as plain text
-      contractText = fileBuffer.toString("utf-8").replace(/[^\x20-\x7E\n\r\t]/g, " ");
+    let fileName = "Contract";
+    let fileSize = 0;
+
+    const contentType = req.headers.get("content-type") || "";
+
+    if (contentType.includes("application/json")) {
+      const body = await req.json();
+      contractText = body.text || "";
+      fileName = body.fileName || "Contract";
+      fileSize = body.fileSize || contractText.length;
+    } else {
+      const formData = await req.formData();
+      const file = formData.get("contract") as File | null;
+
+      if (!file) {
+        return NextResponse.json({ error: "No file uploaded" }, { status: 400 });
+      }
+
+      fileName = file.name;
+      fileSize = file.size;
+      const fileBuffer = Buffer.from(await file.arrayBuffer());
+
+      // Extract text from PDF
+      try {
+        // pdf-parse is in serverExternalPackages so we can require it directly
+        // eslint-disable-next-line @typescript-eslint/no-require-imports
+        const pdfParseModule = require("pdf-parse");
+        // Handle both CJS default export and named export
+        const pdfParse = pdfParseModule.default || pdfParseModule;
+        const pdfData = await pdfParse(fileBuffer);
+        contractText = pdfData.text;
+      } catch (pdfError) {
+        console.error("PDF parse error:", pdfError);
+        // Fallback: try reading as plain text
+        contractText = fileBuffer.toString("utf-8").replace(/[^\x20-\x7E\n\r\t]/g, " ");
+      }
     }
 
     if (!contractText || contractText.trim().length < 50) {
@@ -51,8 +65,8 @@ export async function POST(req: NextRequest) {
 
     return NextResponse.json({
       success: true,
-      fileName: file.name,
-      fileSize: file.size,
+      fileName,
+      fileSize,
       textLength: contractText.length,
       contractText: contractText.slice(0, 20000), // Send truncated for chat
       summary,

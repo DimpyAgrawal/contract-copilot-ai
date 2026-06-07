@@ -13,9 +13,10 @@ export const MONAD_TESTNET = {
 // Simple Contract Registry ABI (for storing hashes)
 // Deploy this contract on Monad testnet first
 const CONTRACT_REGISTRY_ABI = [
-  "function registerContract(bytes32 hash, string metadata) external",
-  "function verify(bytes32 hash) external view returns (bool exists, uint256 timestamp, address submitter)",
-  "event ContractRegistered(bytes32 indexed hash, address indexed submitter, uint256 timestamp, string metadata)",
+  "function registerContract(bytes32 hash, tuple(address party, bytes signature)[] partySigs, string ipfsHash) external",
+  "function verify(bytes32 hash) external view returns (uint256 timestamp, address[] memory parties, string memory ipfsHash)",
+  "function getContractsByUser(address user) external view returns (bytes32[] memory)",
+  "event ContractRegistered(bytes32 indexed hash, string ipfsHash)"
 ];
 
 // Replace with deployed contract address on Monad testnet

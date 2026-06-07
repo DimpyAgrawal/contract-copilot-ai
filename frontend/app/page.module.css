@@ -470,3 +470,173 @@
   .stepArrow { display: none; }
   .footerInner { flex-direction: column; align-items: flex-start; }
 }
+
+/* ─── Web3 Login & Dashboard ─── */
+.loginContainer {
+  max-width: 480px;
+  margin: 100px auto;
+  padding: 40px;
+  text-align: center;
+  border-radius: var(--radius-lg);
+  border: 1px solid var(--border-glass);
+}
+
+.loginIcon {
+  font-size: 3rem;
+  margin-bottom: 24px;
+}
+
+.loginTitle {
+  font-size: 1.8rem;
+  font-weight: 800;
+  margin-bottom: 12px;
+}
+
+.loginDesc {
+  color: var(--text-secondary);
+  font-size: 0.9rem;
+  line-height: 1.6;
+  margin-bottom: 32px;
+}
+
+.dashboard {
+  max-width: 1200px;
+  margin: 0 auto;
+  padding: 40px 24px;
+}
+
+.dashboardInner {
+  display: grid;
+  grid-template-columns: 240px 1fr;
+  gap: 32px;
+  align-items: start;
+}
+
+.sidebar {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 20px;
+  border-radius: var(--radius-md);
+}
+
+.sidebarItem {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 12px 16px;
+  color: var(--text-secondary);
+  font-size: 0.9rem;
+  font-weight: 600;
+  border: none;
+  background: transparent;
+  border-radius: var(--radius-sm);
+  cursor: pointer;
+  text-align: left;
+  transition: all var(--transition-fast);
+}
+
+.sidebarItem:hover {
+  color: var(--text-primary);
+  background: var(--bg-glass);
+}
+
+.sidebarItemActive {
+  color: white;
+  background: var(--primary) !important;
+  box-shadow: 0 4px 12px rgba(99, 102, 241, 0.3);
+}
+
+.sidebarDivider {
+  height: 1px;
+  background: var(--border-glass);
+  margin: 12px 0;
+}
+
+.contractsGrid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(280px, 1fr));
+  gap: 20px;
+}
+
+.contractCard {
+  padding: 24px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  cursor: pointer;
+  transition: transform var(--transition-med);
+}
+
+.contractCard:hover {
+  transform: translateY(-2px);
+}
+
+.contractCardTitle {
+  font-size: 1rem;
+  font-weight: 700;
+  color: var(--text-primary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.contractCardHash {
+  font-family: "JetBrains Mono", monospace;
+  font-size: 0.72rem;
+  color: var(--text-muted);
+  background: rgba(255, 255, 255, 0.03);
+  padding: 4px 8px;
+  border-radius: 4px;
+  border: 1px solid var(--border-glass);
+  text-overflow: ellipsis;
+  overflow: hidden;
+}
+
+.contractCardMeta {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  font-size: 0.75rem;
+  color: var(--text-muted);
+  margin-top: 8px;
+}
+
+.contractCardStatus {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-weight: 600;
+}
+
+.emptyState {
+  text-align: center;
+  padding: 60px 24px;
+  border-radius: var(--radius-lg);
+  border: 1px dashed var(--border-glass);
+  color: var(--text-secondary);
+}
+
+.emptyStateIcon {
+  font-size: 2.5rem;
+  margin-bottom: 16px;
+}
+
+.emptyStateTitle {
+  font-size: 1.1rem;
+  font-weight: 700;
+  margin-bottom: 8px;
+  color: var(--text-primary);
+}
+
+@media (max-width: 900px) {
+  .dashboardInner {
+    grid-template-columns: 1fr;
+  }
+  .sidebar {
+    flex-direction: row;
+    overflow-x: auto;
+    padding: 8px;
+  }
+}
+
